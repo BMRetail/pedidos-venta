@@ -206,13 +206,14 @@ select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/
     <div class="section">
       <div class="section-title">Datos del cliente</div>
       <div class="field">
-        <label class="required">Cliente (razón social)</label>
-        <input type="text" id="cliente" placeholder="Escribe para buscar..." autocomplete="off">
+        <label class="required">Cliente</label>
+        <div class="hint" style="margin:-2px 0 6px">Por cualquier palabra del nombre, por CIF o por código de cliente (con o sin ceros).</div>
+        <input type="text" id="cliente" placeholder="Nombre, CIF o código de cliente" autocomplete="off">
         <div class="autocomplete-list" id="cliente_list"></div>
       </div>
-      <div class="field">
-        <label>O busca por código de cliente</label>
-        <input type="text" id="partner" placeholder="Escribe para buscar..." autocomplete="off">
+      <div class="field campo-oculto-f">
+        <label>Cliente (elígelo de la lista)</label>
+        <input type="text" id="partner" autocomplete="off" tabindex="-1">
         <div class="autocomplete-list" id="partner_list"></div>
       </div>
       <div class="field">
@@ -2894,6 +2895,96 @@ document.getElementById('direccion').addEventListener('input', ()=>{ if(PREF_F) 
 const limpiarFormPrevF=window.limpiarFormulario;
 if(limpiarFormPrevF) window.limpiarFormulario=function(){ PREF_F=null; notaPrefF(''); return limpiarFormPrevF.apply(this, arguments); };
 
+/* ---------- 14/12/2026 (Rossy, maqueta maquetas/maqueta_buscador_cliente.html): UN SOLO buscador de cliente ----------
+   Nombre (cualquier palabra, en cualquier orden), CIF (entero o el principio) o código (con o sin ceros).
+   El código se sigue guardando en #partner (oculto): validación, envío, pasos y borrador no cambian.
+   Los clientes INACTIVOS en el ERP salen ya marcados en la lista. Si se cambia el texto tras elegir, el cliente se quita
+   (antes, con el código a la vista, se veía; ahora no se podría ver y podría irse el pedido a otro cliente). */
+document.head.insertAdjacentHTML('beforeend','<style>'+
+  '.tag-ina-f{display:inline-block;margin-left:6px;font-size:10px;font-weight:800;color:#fff;background:var(--bm-red);border-radius:6px;padding:1px 6px;vertical-align:1px}'+
+  '.aviso-cli-f{margin-top:8px;background:#FDECEC;border:1.5px solid var(--bm-red);color:#7a1418;border-radius:8px;padding:10px 12px;font-size:13.5px;line-height:1.45}'+
+  '.campo-oculto-f{display:none!important}</style>');
+function escCliF(t){ return String(t==null?'':t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+const datosCliF={};   // partner -> {n, cif, e}: lo que se sabe de cada cliente (para no volver a leerlo)
+function itemCliF(p){
+  const d=datosCliF[p]||{}, ina=d.e==='Inactivo';
+  return {partner:p, razonSocial:d.n||p, contacto:d.ct,
+    mainText:'<b'+(ina?' style="color:#8a1f24"':'')+'>'+escCliF(d.n||p)+'</b>'+(ina?'<span class="tag-ina-f">INACTIVO</span>':''),
+    subText:'Partner '+escCliF(sinCeros(p))+(d.cif?' · CIF '+escCliF(d.cif):'')};
+}
+function guardarCliF(p, c, desdeFirestore){
+  const d=datosCliF[p]||(datosCliF[p]={});
+  if(c.razonSocial||c.n) d.n=c.razonSocial||c.n;
+  if(c.cif) d.cif=c.cif;
+  if(c.contactoAutorizadoHabitual) d.ct=c.contactoAutorizadoHabitual;
+  if(desdeFirestore){ d.e=c.estadoErp||''; d.leido=true; }
+}
+// aviso debajo del campo (lo usa también el bloque de cliente inactivo)
+function avisoCliF(html){
+  let a=document.getElementById('avisoCliF');
+  if(!a){ const l=document.getElementById('cliente_list'); if(!l) return false; l.insertAdjacentHTML('afterend','<div id="avisoCliF" class="aviso-cli-f"></div>'); a=document.getElementById('avisoCliF'); }
+  a.innerHTML=html; a.style.display='block'; return true;
+}
+function quitarAvisoCliF(){ const a=document.getElementById('avisoCliF'); if(a) a.style.display='none'; }
+
+let busqCliF=0;
+async function buscarClienteUnicoAhoraF(term){
+  const listEl=document.getElementById('cliente_list'), inp=document.getElementById('cliente');
+  term=String(term||'').trim();
+  if(term.length<2){ listEl.classList.remove('open'); return; }
+  const n=++busqCliF, vigente=()=>n===busqCliF && inp.value.trim()===term;
+  const soloDig=/^\d+$/.test(term), compacto=term.replace(/[\s.\-]/g,'').toUpperCase();
+  const pareceCif=/^[A-Z0-9]{3,10}$/.test(compacto) && /\d/.test(compacto);
+  const orden=[];   // partners en orden de relevancia
+  const poner=p=>{ if(p && !orden.includes(p)) orden.push(p); };
+  const pintar=()=>{ if(vigente()) renderAutocomplete(listEl, orden.slice(0,10).map(itemCliF), function(it){ onClienteSeleccionado(it); }); };
+  // 1) al momento: clientes con comercial (lista descargada) por código sin ceros y por cualquier palabra del nombre
+  if(soloDig){
+    const cod=sinCeros(term);
+    clientesApp.filter(c=>sinCeros(c.p)===cod).concat(clientesApp.filter(c=>sinCeros(c.p).startsWith(cod)))
+      .slice(0,8).forEach(c=>{ guardarCliF(c.p,{n:c.n}); poner(c.p); });
+  }
+  buscarClienteLocal(term).forEach(x=>{ guardarCliF(x.partner,{n:x.razonSocial}); poner(x.partner); });
+  pintar();
+  // 2) en Firestore: todos los clientes del ERP (también los que no tienen comercial)
+  const filas=s=>{ const r=[]; s.forEach(d=>r.push([d.id, d.data()])); return r; };
+  const cons=[];
+  if(soloDig && term.length<=8) cons.push(getDoc(doc(db,'clientes',term.padStart(8,'0'))).then(s=>s.exists()?[[s.id, s.data(), 0]]:[]).catch(()=>[]));
+  if(soloDig && term.startsWith('0')) cons.push(getDocs(query(collection(db,'clientes'), orderBy('partner'), startAt(term), endAt(term+''), limit(8))).then(filas).catch(()=>[]));
+  if(/[a-zñ]/i.test(term)){ const t=term.toLowerCase(); cons.push(getDocs(query(collection(db,'clientes'), orderBy('razonSocialLower'), startAt(t), endAt(t+''), limit(8))).then(filas).catch(()=>[])); }
+  if(pareceCif) cons.push(getDocs(query(collection(db,'clientes'), orderBy('cifUpper'), startAt(compacto), endAt(compacto+''), limit(8))).then(filas).catch(()=>[]));
+  const res=await Promise.all(cons);
+  if(!vigente()) return;
+  const exactos=[], resto=[];
+  res.forEach(lista=>lista.forEach(([p,c,ex])=>{ guardarCliF(p,c,true); (ex===0?exactos:resto).push(p); }));
+  const antes=orden.splice(0);
+  exactos.concat(antes, resto).forEach(poner);
+  pintar();
+  // 3) estado (y CIF) de los que salieron de la lista descargada y aún no se han leído
+  const faltan=orden.slice(0,10).filter(p=>!(datosCliF[p]||{}).leido);
+  if(faltan.length){
+    await Promise.all(faltan.map(p=>getDoc(doc(db,'clientes',p)).then(s=>{ if(s.exists()) guardarCliF(p, s.data(), true); }).catch(()=>{})));
+    pintar();
+  }
+}
+const buscarClienteUnicoF=debounce(buscarClienteUnicoAhoraF, 300);
+// si se cambia el texto después de elegir, el cliente elegido se quita (hay que volver a elegirlo de la lista)
+document.getElementById('cliente').addEventListener('input', function(){
+  quitarAvisoCliF();
+  if(clienteSeleccionado && this.value.trim()!==String(clienteSeleccionado.razonSocial||'').trim()){
+    clienteSeleccionado=null; document.getElementById('partner').value='';
+    if(typeof pintarFijoCli==='function') pintarFijoCli();
+    pintarContactos();
+  }
+});
+onClienteSeleccionado=(function(o){ return function(it){ quitarAvisoCliF(); return o(it); }; })(onClienteSeleccionado);
+// texto escrito pero sin elegir de la lista: se avisa debajo del campo
+const validateSinElegirF=validate;
+validate=function(){
+  if(f('cliente') && !f('partner')){ avisoCliF('Elige el cliente de la lista que sale al escribir.'); document.getElementById('cliente').classList.add('error'); return false; }
+  return validateSinElegirF.apply(this, arguments);
+};
+
 /* ---------- 14/12/2026 (Rossy): cliente INACTIVO en el ERP -> aviso y no se le puede pasar pedido ----------
    Estado = clientes/{partner}.estadoErp (carga diaria: rol cliente de LN, ttccom110.t_bpst, o partner general inactivo).
    Vale para todas las entradas: buscar por nombre o código, llegar desde el Rutero y recuperar un borrador.
@@ -2904,8 +2995,12 @@ async function estadoClienteF(partner){
   catch(e){ console.error('estado del cliente', e); return ''; }   // sin lectura no se bloquea: el ERP lo frenará igualmente
 }
 function avisoClienteInactivoF(razon, partner){
-  showStatus('⚠ '+(razon||'Este cliente')+' ('+sinCeros(partner)+') está INACTIVO en el ERP: no se le puede pasar pedido. Elige otro partner o consulta con tu supervisor.', false);
+  // 14/12/2026 (Rossy): el aviso, debajo del campo del cliente (no arriba); si no existe ese hueco, arriba como antes
+  const html='⚠ <b>'+escHtmlInaF(razon||'Este cliente')+'</b> ('+escHtmlInaF(sinCeros(partner))+') está <b>INACTIVO</b> en el ERP: no se le puede pasar pedido. Elige otro cliente o consulta con tu supervisor.';
+  if(typeof avisoCliF==='function' && avisoCliF(html)) return;
+  showStatus('⚠ '+(razon||'Este cliente')+' ('+sinCeros(partner)+') está INACTIVO en el ERP: no se le puede pasar pedido. Elige otro cliente o consulta con tu supervisor.', false);
 }
+function escHtmlInaF(t){ return String(t==null?'':t).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 const onClienteSeleccionadoBaseF=onClienteSeleccionado;
 onClienteSeleccionado=function(it){
   onClienteSeleccionadoBaseF(it);
@@ -2934,7 +3029,7 @@ validate=function(){
   setFechaAuto();
   setMinDate();
   renumerarLineas();
-  document.getElementById('cliente').addEventListener('input', function(){ buscarClienteDebounced(this.value); });
+  document.getElementById('cliente').addEventListener('input', function(){ buscarClienteUnicoF(this.value); });
   document.getElementById('partner').addEventListener('input', function(){ buscarPartnerDebounced(this.value); });
   document.getElementById('direccion').addEventListener('input', function(){ if(obraElegida){ obraElegida=null; } coordsObra=null; mostrarObraHint(); buscarDireccionDebounced(this.value); });
   mostrarSugerenciasEnFoco('direccion','direccion_list',()=>obrasCliente.map(itemObra).concat(sugerenciasCliente.direcciones.map(x=>Object.assign({},x,{subText:(x.subText||'')+' · dirección de un pedido anterior (sin código LN)'}))),function(it){ it.obraLN ? elegirObra(it) : seleccionarDireccion(it); });
