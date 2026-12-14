@@ -2894,6 +2894,42 @@ document.getElementById('direccion').addEventListener('input', ()=>{ if(PREF_F) 
 const limpiarFormPrevF=window.limpiarFormulario;
 if(limpiarFormPrevF) window.limpiarFormulario=function(){ PREF_F=null; notaPrefF(''); return limpiarFormPrevF.apply(this, arguments); };
 
+/* ---------- 14/12/2026 (Rossy): cliente INACTIVO en el ERP -> aviso y no se le puede pasar pedido ----------
+   Estado = clientes/{partner}.estadoErp (carga diaria: rol cliente de LN, ttccom110.t_bpst, o partner general inactivo).
+   Vale para todas las entradas: buscar por nombre o código, llegar desde el Rutero y recuperar un borrador.
+   No se muestra el motivo del bloqueo: el comercial debe consultarlo, no suponerlo. */
+const clientesInactivosF={};   // partner -> true si se comprobó que está inactivo
+async function estadoClienteF(partner){
+  try{ const s=await getDoc(doc(db,'clientes',partner)); return s.exists() ? (s.data().estadoErp||'') : ''; }
+  catch(e){ console.error('estado del cliente', e); return ''; }   // sin lectura no se bloquea: el ERP lo frenará igualmente
+}
+function avisoClienteInactivoF(razon, partner){
+  showStatus('⚠ '+(razon||'Este cliente')+' ('+sinCeros(partner)+') está INACTIVO en el ERP: no se le puede pasar pedido. Elige otro partner o consulta con tu supervisor.', false);
+}
+const onClienteSeleccionadoBaseF=onClienteSeleccionado;
+onClienteSeleccionado=function(it){
+  onClienteSeleccionadoBaseF(it);
+  const partner=it && it.partner; if(!partner) return;
+  estadoClienteF(partner).then(function(est){
+    if(est!=='Inactivo') return;
+    clientesInactivosF[partner]=true;
+    if(!clienteSeleccionado || clienteSeleccionado.partner!==partner) return;   // ya ha elegido otro
+    clienteSeleccionado=null;
+    document.getElementById('cliente').value='';
+    document.getElementById('partner').value='';
+    if(typeof pintarFijoCli==='function') pintarFijoCli();
+    pintarContactos();
+    avisoClienteInactivoF(it.razonSocial, partner);
+  });
+};
+// por si se intenta enviar con un cliente que ya se sabe inactivo
+const validateBaseF=validate;
+validate=function(){
+  const p=f('partner');
+  if(p && clientesInactivosF[p]){ avisoClienteInactivoF(f('cliente'), p); return false; }
+  return validateBaseF.apply(this, arguments);
+};
+
 (async function init(){
   setFechaAuto();
   setMinDate();
