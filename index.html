@@ -2905,7 +2905,7 @@ function escCliF(t){ return String(t==null?'':t).replace(/[&<>"]/g,c=>({'&':'&am
 const datosCliF={};   // partner -> {n, cif, e}: lo que se sabe de cada cliente (para no volver a leerlo)
 function itemCliF(p){
   const d=datosCliF[p]||{}, ina=d.e==='Inactivo';
-  return {partner:p, razonSocial:d.n||p, contacto:d.ct,
+  return {partner:p, razonSocial:d.n||p, contacto:d.ct, html:true,   // mainText/subText ya escapados (la lista pinta el resto como texto)
     mainText:'<b'+(ina?' style="color:#8a1f24"':'')+'>'+escCliF(d.n||p)+'</b>'+(ina?'<span class="tag-ina-f">INACTIVO</span>':''),
     subText:'Partner '+escCliF(sinCeros(p))+(d.cif?' · CIF '+escCliF(d.cif):'')};
 }
@@ -2920,7 +2920,10 @@ function guardarCliF(p, c, desdeFirestore){
 function avisoCliF(html){
   let a=document.getElementById('avisoCliF');
   if(!a){ const l=document.getElementById('cliente_list'); if(!l) return false; l.insertAdjacentHTML('afterend','<div id="avisoCliF" class="aviso-cli-f"></div>'); a=document.getElementById('avisoCliF'); }
-  a.innerHTML=html; a.style.display='block'; return true;
+  a.innerHTML=html; a.style.display='block';
+  // al elegir el cliente la app ya ha bajado al campo siguiente: que el aviso se vea
+  setTimeout(()=>{ if(a.style.display!=='none' && a.offsetParent!==null) a.scrollIntoView({block:'nearest', behavior:'smooth'}); }, 120);
+  return true;
 }
 function quitarAvisoCliF(){ const a=document.getElementById('avisoCliF'); if(a) a.style.display='none'; }
 
@@ -2947,7 +2950,9 @@ async function buscarClienteUnicoAhoraF(term){
   const filas=s=>{ const r=[]; s.forEach(d=>r.push([d.id, d.data()])); return r; };
   const cons=[];
   if(soloDig && term.length<=8) cons.push(getDoc(doc(db,'clientes',term.padStart(8,'0'))).then(s=>s.exists()?[[s.id, s.data(), 0]]:[]).catch(()=>[]));
-  if(soloDig && term.startsWith('0')) cons.push(getDocs(query(collection(db,'clientes'), orderBy('partner'), startAt(term), endAt(term+''), limit(8))).then(filas).catch(()=>[]));
+  // código a medias: tal cual y, si no lleva ceros, también con un 0 delante (los códigos son de 8 cifras: 04405288)
+  if(soloDig && term.length<8) [...new Set([term, term.startsWith('0')?term:'0'+term])].forEach(pre=>
+    cons.push(getDocs(query(collection(db,'clientes'), orderBy('partner'), startAt(pre), endAt(pre+''), limit(8))).then(filas).catch(()=>[])));
   if(/[a-zñ]/i.test(term)){ const t=term.toLowerCase(); cons.push(getDocs(query(collection(db,'clientes'), orderBy('razonSocialLower'), startAt(t), endAt(t+''), limit(8))).then(filas).catch(()=>[])); }
   if(pareceCif) cons.push(getDocs(query(collection(db,'clientes'), orderBy('cifUpper'), startAt(compacto), endAt(compacto+''), limit(8))).then(filas).catch(()=>[]));
   const res=await Promise.all(cons);
@@ -2981,6 +2986,21 @@ validate=function(){
   if(f('cliente') && !f('partner')){ avisoCliF('Elige el cliente de la lista que sale al escribir.'); document.getElementById('cliente').classList.add('error'); return false; }
   return validateSinElegirF.apply(this, arguments);
 };
+// paso 1 («Siguiente»): el código va oculto, así que se marca en rojo el campo visible, se avisa debajo y no sale «Cliente» dos veces
+if(typeof faltanF==='function'){
+  const faltanSinElegirF=faltanF;
+  faltanF=function(ids){
+    const m=faltanSinElegirF(ids);
+    if(ids.includes('partner') && !f('partner')){
+      const lab='Cliente (elígelo de la lista)', cli=document.getElementById('cliente');
+      if(!f('cliente')){ const i=m.indexOf(lab); if(i>=0) m.splice(i,1); }
+      else { cli.classList.add('error'); avisoCliF('Elige el cliente de la lista que sale al escribir.'); }
+    }
+    return m;
+  };
+}
+// «Limpiar formulario» no lanza el evento de escribir: se quita aquí el aviso
+window.limpiarFormulario=(function(o){ return function(){ quitarAvisoCliF(); return o.apply(this, arguments); }; })(window.limpiarFormulario);
 
 /* ---------- 14/12/2026 (Rossy): cliente INACTIVO en el ERP -> aviso y no se le puede pasar pedido ----------
    Estado = clientes/{partner}.estadoErp (carga diaria: rol cliente de LN, ttccom110.t_bpst, o partner general inactivo).
@@ -3021,6 +3041,116 @@ validate=function(){
   if(p && clientesInactivosF[p]){ avisoClienteInactivoF(f('cliente'), p); return false; }
   return validateBaseF.apply(this, arguments);
 };
+
+/* ================= 14/12/2026 · Revisión completa de la app (Rossy: «corrige lo de la dirección» + /code-review de todo) =================
+   1) Al CAMBIAR DE CLIENTE se quita la dirección de obra del cliente anterior (y lo rellenado de su último pedido).
+      Si la dirección se escribió ANTES de elegir cliente, se respeta. Recuperar un pedido a medias la vuelve a poner.
+   2) SEGURIDAD: las listas de sugerencias pintaban como HTML lo que viene de otros pedidos (dirección, contacto en obra…)
+      o de fuera (Mapbox, LN). Ahora se pinta como texto; solo el buscador de cliente marca su HTML (ya escapado) con html:true.
+   3) Datos del cliente anterior: si se cambia de cliente antes de que lleguen sus contactos, obras, compras o pedidos
+      anteriores (mala cobertura), la respuesta vieja ya no pisa la del cliente nuevo.
+   4) CSV de carga a LN: el «;» o un salto de línea escritos en la bandeja ya no descolocan las columnas. */
+
+/* ---------- 2) listas de sugerencias: texto, no HTML ---------- */
+renderAutocomplete=function(listEl, items, onPick){
+  listEl.innerHTML='';
+  if(!items.length){ listEl.classList.remove('open'); return; }
+  items.forEach(function(it){
+    const row=document.createElement('div');
+    row.className='autocomplete-item';
+    const m=it.html ? String(it.mainText||'') : esc(it.mainText);
+    const s=it.subText ? (it.html ? String(it.subText) : esc(it.subText)) : '';
+    row.innerHTML=m+(s?'<small>'+s+'</small>':'');
+    row.onclick=function(){ onPick(it); listEl.classList.remove('open'); };
+    listEl.appendChild(row);
+  });
+  listEl.classList.add('open');
+};
+
+/* ---------- 3) respuestas viejas al cambiar de cliente ---------- */
+let tokLNF=0, tokComprasF=0, tokPrevF=0, tokSugF=0;
+cargarDatosLN=async function(partner){
+  const n=++tokLNF;
+  contactosCliente=[]; obrasCliente=[]; obraElegida=null; mostrarObraHint();
+  const pCompras=cargarComprasCliente(partner);   // a la vez que contactos y obras
+  try{
+    const [c,o]=await Promise.all([getDoc(doc(db,'contactosLN',partner)), getDoc(doc(db,'obrasLN',partner))]);
+    if(n!==tokLNF) return;   // ya se ha elegido otro cliente
+    contactosCliente=c.exists()?(c.data().lista||[]):[];
+    obrasCliente=o.exists()?(o.data().lista||[]):[];
+  }catch(e){ if(n!==tokLNF) return; console.error('datos LN', e); showStatus('No se pudieron leer los contactos u obras de LN: '+e.message, false); }
+  pintarContactos(); mostrarObraHint();
+  await pCompras;
+};
+cargarComprasCliente=async function(partner){
+  const n=++tokComprasF;
+  comprasCliente=[]; COMPRAS={};
+  let lista=[];
+  try{ const r=await getDoc(doc(db,'comprasLN',partner)); lista=r.exists()?(r.data().lista||[]):[]; }
+  catch(e){ console.error('compras del cliente', e); }
+  if(n!==tokComprasF) return;
+  lista.forEach(x=>{ const a={c:x[0],n:x[1],uf:x[2],uq:x[3],ud:x[4]}; comprasCliente.push(a); COMPRAS[a.c]=a; });
+  const q=document.getElementById('buscaArt');
+  if(q && (document.activeElement===q || q.value)) buscarArt();
+};
+cargarPedidosPrevF=async function(partner){
+  const n=++tokPrevF;
+  PEDIDOS_PREV_F=[];
+  if(!partner) return;
+  const lista=[];
+  try{
+    const snap=await getDocs(query(collection(db,'pedidos'), where('clientePartner','==',partner), orderBy('creadoEn','desc'), limit(20)));
+    snap.forEach(d=>lista.push(d.data()));
+  }catch(e){ console.error('pedidos anteriores de la obra', e); return; }
+  if(n!==tokPrevF) return;
+  PEDIDOS_PREV_F=lista;
+  // si la obra ya estaba elegida antes de que llegaran los pedidos, se aplica ahora
+  if(!PREF_F && obraElegida) aplicarPrefF({obraLN:obraElegida.cod, direccion:f('direccion')});
+  else if(!PREF_F && f('direccion')) aplicarPrefF({direccion:f('direccion')});
+};
+// sugerencias de los últimos pedidos del cliente (direcciones y contactos): misma lógica de siempre, sin mezclar clientes
+async function sugerenciasClienteF(partner){
+  const n=++tokSugF;
+  sugerenciasCliente={direcciones:[],contactosAutorizados:[],contactosObra:[]};
+  if(!partner) return;
+  try{
+    const snap=await getDocs(query(collection(db,'pedidos'), where('clientePartner','==',partner), orderBy('creadoEn','desc'), limit(5)));
+    if(n!==tokSugF) return;
+    const s={direcciones:[],contactosAutorizados:[],contactosObra:[]}, vDir=new Set(), vAut=new Set(), vObra=new Set();
+    snap.forEach(function(d){
+      const p=d.data();
+      if(p.direccion && !vDir.has(p.direccion)){ vDir.add(p.direccion); s.direcciones.push({mainText:p.direccion,subText:[p.cp,p.municipio].filter(Boolean).join(' '),direccion:p.direccion,cp:p.cp,municipio:p.municipio}); }
+      if(p.contactoAutorizado && !vAut.has(p.contactoAutorizado)){ vAut.add(p.contactoAutorizado); s.contactosAutorizados.push({mainText:p.contactoAutorizado,contacto:p.contactoAutorizado}); }
+      if(p.contactoObra && !vObra.has(p.contactoObra)){ vObra.add(p.contactoObra); s.contactosObra.push({mainText:p.contactoObra,subText:p.telefonoObra||'',contacto:p.contactoObra,telefono:p.telefonoObra}); }
+    });
+    sugerenciasCliente=s;
+  }catch(err){ console.error(err); }
+}
+// misma cadena que antes (pedido_obra_previa.js): quitar lo rellenado de la obra anterior y leer los pedidos de este cliente
+cargarSugerenciasCliente=function(partner){ quitarPrefF(); cargarPedidosPrevF(partner); return sugerenciasClienteF(partner); };
+
+/* ---------- 1) cambio de cliente: fuera la dirección de obra del anterior ---------- */
+let partnerDireccionF=null;   // cliente al que pertenece la dirección que hay escrita
+function quitarDireccionClienteAnteriorF(){
+  ['direccion','cp','municipio'].forEach(id=>{ const e=document.getElementById(id); if(e){ e.value=''; e.classList.remove('error'); } });
+  obraElegida=null; coordsObra=null;
+  quitarPrefF();   // contacto en obra y calle rellenados del último pedido a esa obra (lo que el comercial no haya tocado)
+  mostrarObraHint();
+  if(typeof pintarBorrarDirF==='function') pintarBorrarDirF();
+  programarAlmacen();
+}
+onClienteSeleccionado=(function(o){ return function(it){
+  const nuevo=it && it.partner;
+  if(nuevo && partnerDireccionF && partnerDireccionF!==nuevo && (f('direccion') || f('cp') || f('municipio'))) quitarDireccionClienteAnteriorF();
+  if(nuevo) partnerDireccionF=nuevo;
+  return o(it);
+}; })(onClienteSeleccionado);
+window.limpiarFormulario=(function(o){ return function(){ partnerDireccionF=null; return o.apply(this, arguments); }; })(window.limpiarFormulario);
+
+/* ---------- 4) CSV de carga a LN ---------- */
+const csvPedidoSinLimpiarF=csvPedido;
+const limpiaCsvF=v=>String(v==null?'':v).replace(/[;\r\n]+/g,' ').trim();
+csvPedido=function(p, alm, fr, dir, con){ return csvPedidoSinLimpiarF(p, limpiaCsvF(alm), limpiaCsvF(fr), limpiaCsvF(dir), limpiaCsvF(con)); };
 
 (async function init(){
   setFechaAuto();
